@@ -251,6 +251,15 @@ const MODE_TOOL = {
 }
 let registered: Array<() => Promise<void>> = []
 
+// Every change reads the whole record, edits it and writes it back, so two
+// calls at once would each write over the other. They take turns here instead.
+let queue: Promise<unknown> = Promise.resolve()
+function serialized<T>(work: () => Promise<T>): Promise<T> {
+  const run = queue.then(work)
+  queue = run.catch(() => undefined)
+  return run
+}
+
 // Older engines answer a registration without dispose: the tool then stays
 // listed until the session ends and answers from the saved record.
 const disposer = (registration: object): (() => Promise<void>) =>
@@ -378,9 +387,11 @@ export const register: Register = on => {
     }
     const args = e.args.trim()
     const word = args.toLowerCase()
-    if (CLOSE_WORDS.has(word)) return closeProject(io)
-    if (IMAGE_WORDS.has(word)) return requestImage(io)
-    return openProject(io, args)
+    return serialized(() => {
+      if (CLOSE_WORDS.has(word)) return closeProject(io)
+      if (IMAGE_WORDS.has(word)) return requestImage(io)
+      return openProject(io, args)
+    })
   })
 
   on('tool.run', { tool: 'mcp__narsil-idea__project_mode' as never }, async ($, e) => {
@@ -408,12 +419,14 @@ export const register: Register = on => {
     }
     const input = e as unknown as Record<string, unknown>
     try {
-      const done = text(input.action) === 'close' ? await closeProject(io) : await openProject(io, text(input.name))
-      const state = await io.state()
-      const message = state.isActive && state.project
-        ? `${done.text}\nFacilitator mode is on from now on: greet briefly, say what is saved, and ask your first question.\n\n${facilitator(state.project)}`
-        : done.text ?? ''
-      return { result: message }
+      return await serialized(async () => {
+        const done = text(input.action) === 'close' ? await closeProject(io) : await openProject(io, text(input.name))
+        const state = await io.state()
+        const message = state.isActive && state.project
+          ? `${done.text}\nFacilitator mode is on from now on: greet briefly, say what is saved, and ask your first question.\n\n${facilitator(state.project)}`
+          : done.text ?? ''
+        return { result: message }
+      })
     } catch (error) {
       return { deny: `narsil-idea: ${error instanceof Error ? error.message : String(error)}` }
     }
@@ -443,15 +456,17 @@ export const register: Register = on => {
         closePane: async () => undefined,
         submit: async () => undefined,
       }
-      const state = await io.state()
-      const project = state.project ?? (await loadProject(io))
-      if (!project) return { deny: 'No narsil-idea project is open here. Start one with project_mode when the person asks for it.' }
-      try {
-        const done = await tool.run(io, project, e as unknown as Record<string, unknown>)
-        return { result: done.message }
-      } catch (error) {
-        return { deny: `narsil-idea: ${error instanceof Error ? error.message : String(error)}` }
-      }
+      return serialized(async () => {
+        const state = await io.state()
+        const project = state.project ?? (await loadProject(io))
+        if (!project) return { deny: 'No narsil-idea project is open here. Start one with project_mode when the person asks for it.' }
+        try {
+          const done = await tool.run(io, project, e as unknown as Record<string, unknown>)
+          return { result: done.message }
+        } catch (error) {
+          return { deny: `narsil-idea: ${error instanceof Error ? error.message : String(error)}` }
+        }
+      })
     })
   }
 

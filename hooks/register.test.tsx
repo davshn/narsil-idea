@@ -103,3 +103,28 @@ test('project_mode opens a project from a request in plain words', async ($, on)
   const closed = await $.tool.call({ tool: 'mcp__narsil-idea__project_mode', action: 'close' } as never)
   expect((closed as { result?: string }).result).toBe('Facilitator mode closed. The record stays in docs/project/.')
 })
+
+test('parallel record changes keep every change', async ($, on) => {
+  const files = new Map<string, string>()
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'idea' } }))
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('session.root', () => ({ value: '/work' }))
+  on('session.info', () => ({ value: { platform: 'linux' } as never }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__narsil-idea__project_mode', action: 'open', name: 'Desk Shelf' } as never)
+  await Promise.all(['Plywood', 'Magnets', 'LED strip'].map(idea =>
+    $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text: idea } as never)))
+
+  const record = [...files].find(([path]) => path.replace(/\\/g, '/').endsWith('docs/project/project.json'))?.[1]
+  const ideas = (JSON.parse(record ?? '{}').ideas as Array<{ text: string }>).map(idea => idea.text).sort()
+  expect(ideas).toEqual(['LED strip', 'Magnets', 'Plywood'])
+})
