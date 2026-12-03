@@ -1,43 +1,28 @@
 import { expect, test } from 'claude-code/testing'
-
-// The test runner has timers; the mod's types leave them out because the module itself has none.
-declare const setTimeout: (run: () => void, ms: number) => unknown
-
-const PANE = {
-  plugin: 'narsil-idea',
-  component: 'Pane',
-  requestId: 'narsil-idea',
-  props: {
-    title: 'Desk Shelf',
-    isFocused: false,
-    bodyColumns: 60,
-    placement: 'dock',
-    scroll: { offset: 0, bodyRows: 30 },
-    view: {},
-  },
-} as const
+import type { TestBody } from 'claude-code/testing'
 
 // The engine stamps origin and presentation on a typed command; a test leaves them out.
 const idea = (args: string) => ({ command: 'idea', args }) as never
 
-test('the pane asks for /idea before any project exists', async ($) => {
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+type On = Parameters<TestBody>[1]
 
-  expect((await ui.find({ type: 'Text' }))?.text).toBe('Run /idea <project name> to start a project.')
-  await ui.unmount()
-})
-
-test('/idea <name> saves the record, opens the pane and starts facilitating', async ($, on) => {
+// What the engine does for the mod in every test: files in memory, a dashboard
+// server that starts and stays up, a browser that opens. Each test adds its own hooks.
+function engine(on: On, options: { failFirstWrite?: boolean; noServer?: boolean } = {}) {
   const files = new Map<string, string>()
-  const submitted: string[] = []
+  const spawned: string[][] = []
+  const opened: string[][] = []
   const tools: string[] = []
-  const saved = (suffix: string) =>
-    [...files].find(([path]) => path.replace(/\\/g, '/').endsWith(suffix))?.[1]
+  const submitted: string[] = []
+  let writes = 0
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', () => ({ value: { command: 'idea' } }))
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
+  // The engine hands the hooks absolute paths, shaped by the platform: match a seeded path by its end.
+  const find = (path: string) => (files.has(path) ? path : [...files.keys()].find(key => path.replace(/\\/g, '/').endsWith(key)))
+  on('fs.exists', (_, e) => ({ value: find(e.path) !== undefined }))
+  on('fs.read', (_, e) => ({ value: files.get(find(e.path) ?? '') ?? '' }))
   on('fs.write', (_, e) => {
+    if (options.failFirstWrite && writes++ === 0) return { deny: 'the disk is full' }
     files.set(e.path, e.text)
     return { value: undefined }
   })
@@ -47,59 +32,83 @@ test('/idea <name> saves the record, opens the pane and starts facilitating', as
     tools.push(e.name)
     return { value: { tool: `mcp__narsil-idea__${e.name}` } }
   })
-  on('ui.open', () => ({ value: { isPlaced: true } }))
   on('clock.after', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => {
     submitted.push(e.text)
     return { text: e.text }
   })
+  // Without a server (Node missing) nothing answers the spawn and its stream rejects, as the engine's does.
+  if (!options.noServer) on('process.spawn', async function* (_: unknown, e: { argv: readonly string[] }) {
+    spawned.push([...e.argv])
+    yield { stream: 'stdout', text: `listening ${41_000 + spawned.length}\n` } as never
+    // The server runs until the mod stops it.
+    await new Promise(() => undefined)
+  } as never)
+  on('process.run', (_, e) => {
+    opened.push([...e.argv])
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const saved = (suffix: string) => [...files].find(([path]) => path.replace(/\\/g, '/').endsWith(suffix))?.[1]
+  const ideas = () => (JSON.parse(saved('docs/project/project.json') ?? '{}').ideas as Array<{ text: string }>).map(entry => entry.text)
+  return { files, spawned, opened, tools, submitted, saved, ideas }
+}
+
+test('/idea <name> saves the record, opens the dashboard in the browser and starts facilitating', async ($, on) => {
+  const mod = engine(on)
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   const ran = await $.command.run(idea('Desk Shelf'))
-  for (let tick = 0; tick < 20 && submitted.length === 0; tick++) await Promise.resolve()
 
-  expect(ran.text).toBe('Started "Desk Shelf" in docs/project/.')
-  expect(JSON.parse(saved('docs/project/project.json') ?? '{}').name).toBe('Desk Shelf')
-  expect(saved('docs/project/PROJECT.md')?.startsWith('# Desk Shelf')).toBe(true)
-  expect(tools).toContain('save_brief')
-  expect(submitted[0]).toBe('Narsil Idea: start facilitating the new project "Desk Shelf".')
-
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  const record = await ui.find({ type: 'Markdown' })
-  expect(String(record?.props.text).includes('_No brief yet._')).toBe(true)
-  await ui.unmount()
-
-  expect(tools).toContain('project_mode')
+  expect(ran.text).toBe('Started "Desk Shelf" in docs/project/.\nDashboard: http://127.0.0.1:41001/')
+  expect(JSON.parse(mod.saved('docs/project/project.json') ?? '{}').name).toBe('Desk Shelf')
+  expect(mod.saved('docs/project/PROJECT.md')?.startsWith('# Desk Shelf')).toBe(true)
+  expect(mod.spawned.length).toBe(1)
+  expect(mod.spawned[0]?.[0]).toBe('node')
+  expect(mod.spawned[0]?.[1]?.replace(/\\/g, '/').endsWith('/dashboard/server.mjs')).toBe(true)
+  expect(mod.spawned[0]?.[2]).toBe('/work')
+  expect(mod.opened).toEqual([['xdg-open', 'http://127.0.0.1:41001/']])
+  expect(mod.tools).toContain('save_brief')
+  expect(mod.tools).toContain('project_mode')
 
   const again = await $.command.run(idea('Another name'))
   expect(again.text).toBe('This folder already holds the project "Desk Shelf". Run /idea to resume it.')
 })
 
+test('the dashboard keeps one server while the mode is on, and closing stops it', async ($, on) => {
+  const mod = engine(on)
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await $.command.run(idea('Desk Shelf'))
+  const resumed = await $.command.run(idea(''))
+  expect(resumed.text).toBe('Resumed "Desk Shelf" in docs/project/.\nDashboard: http://127.0.0.1:41001/')
+  expect(mod.spawned.length).toBe(1)
+  expect(mod.opened.length).toBe(2)
+
+  await $.command.run(idea('cerrar forzar'))
+  await $.command.run(idea(''))
+  expect(mod.spawned.length).toBe(2)
+})
+
+test('the mode opens even when the dashboard cannot start', async ($, on) => {
+  const mod = engine(on, { noServer: true })
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  const ran = await $.command.run(idea('Desk Shelf'))
+
+  expect(ran.text?.startsWith('Started "Desk Shelf" in docs/project/.\nThe dashboard did not open (')).toBe(true)
+  expect(ran.text?.endsWith('); the record is in docs/project/PROJECT.md.')).toBe(true)
+  expect(mod.opened).toEqual([])
+  expect(mod.tools).toContain('save_brief')
+})
+
 test('project_mode opens a project from a request in plain words', async ($, on) => {
-  const files = new Map<string, string>()
-  const opened: string[] = []
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('command.register', () => ({ value: { command: 'idea' } }))
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
-  on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
-    return { value: undefined }
-  })
-  on('session.root', () => ({ value: '/work' }))
-  on('session.info', () => ({ value: { platform: 'linux' } as never }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
-  on('ui.open', (_, e) => {
-    opened.push(String(e.title))
-    return { value: { isPlaced: true } }
-  })
-  on('ui.close', () => ({ value: undefined }))
+  const mod = engine(on)
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   const ran = await $.tool.call({ tool: 'mcp__narsil-idea__project_mode', action: 'open', name: 'Desk Shelf' } as never)
 
-  expect(String((ran as { result?: string }).result).startsWith('Started "Desk Shelf"')).toBe(true)
-  expect(opened).toEqual(['Desk Shelf'])
+  expect(String((ran as { result?: string }).result).startsWith('Started "Desk Shelf" in docs/project/.\nDashboard: http://127.0.0.1:41001/')).toBe(true)
+  expect(mod.opened).toEqual([['xdg-open', 'http://127.0.0.1:41001/']])
   // The engine accepts a registered tool's result only as text (or content blocks).
   expect(typeof (ran as { result?: unknown }).result).toBe('string')
 
@@ -108,46 +117,18 @@ test('project_mode opens a project from a request in plain words', async ($, on)
 })
 
 test('parallel record changes keep every change', async ($, on) => {
-  const files = new Map<string, string>()
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('command.register', () => ({ value: { command: 'idea' } }))
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
-  on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
-    return { value: undefined }
-  })
-  on('session.root', () => ({ value: '/work' }))
-  on('session.info', () => ({ value: { platform: 'linux' } as never }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  const mod = engine(on)
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   await $.tool.call({ tool: 'mcp__narsil-idea__project_mode', action: 'open', name: 'Desk Shelf' } as never)
-  await Promise.all(['Plywood', 'Magnets', 'LED strip'].map(idea =>
-    $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text: idea } as never)))
+  await Promise.all(['Plywood', 'Magnets', 'LED strip'].map(text =>
+    $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text } as never)))
 
-  const record = [...files].find(([path]) => path.replace(/\\/g, '/').endsWith('docs/project/project.json'))?.[1]
-  const ideas = (JSON.parse(record ?? '{}').ideas as Array<{ text: string }>).map(idea => idea.text).sort()
-  expect(ideas).toEqual(['LED strip', 'Magnets', 'Plywood'])
+  expect(mod.ideas().sort()).toEqual(['LED strip', 'Magnets', 'Plywood'])
 })
 
 test('changes sent while /idea is still opening the project wait for it', async ($, on) => {
-  const files = new Map<string, string>()
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('command.register', () => ({ value: { command: 'idea' } }))
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
-  on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
-    return { value: undefined }
-  })
-  on('session.root', () => ({ value: '/work' }))
-  on('session.info', () => ({ value: { platform: 'linux' } as never }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('clock.after', () => ({ value: undefined }))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  const mod = engine(on)
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   const [opened, ...added] = await Promise.all([
@@ -156,109 +137,25 @@ test('changes sent while /idea is still opening the project wait for it', async 
     $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text: 'Magnets' } as never),
   ])
 
-  expect(opened.text).toBe('Started "Desk Shelf" in docs/project/.')
+  expect(opened.text?.startsWith('Started "Desk Shelf" in docs/project/.')).toBe(true)
   for (const result of added) expect(String((result as { result?: string }).result).startsWith('Idea ')).toBe(true)
-  const record = [...files].find(([path]) => path.replace(/\\/g, '/').endsWith('docs/project/project.json'))?.[1]
-  const ideas = (JSON.parse(record ?? '{}').ideas as Array<{ text: string }>).map(entry => entry.text)
-  expect(ideas).toEqual(['Plywood', 'Magnets'])
+  expect(mod.ideas()).toEqual(['Plywood', 'Magnets'])
 })
 
 test('a change that fails does not hold up the ones after it', async ($, on) => {
-  const files = new Map<string, string>()
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('command.register', () => ({ value: { command: 'idea' } }))
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
-  on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
-    return { value: undefined }
-  })
-  on('session.root', () => ({ value: '/work' }))
-  on('session.info', () => ({ value: { platform: 'linux' } as never }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.close', () => ({ deny: 'the pane is gone' }))
-  on('clock.after', () => ({ value: undefined }))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  engine(on, { failFirstWrite: true })
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
-  await $.command.run(idea('Desk Shelf'))
-  const closing = $.command.run(idea('cerrar forzar')).then(() => 'closed', () => 'failed')
-  const adding = $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text: 'Plywood' } as never)
+  const failing = $.command.run(idea('Desk Shelf')).then(() => 'opened', () => 'failed')
+  const retrying = $.command.run(idea('Desk Shelf'))
 
-  expect(await closing).toBe('failed')
-  expect(String((await adding as { result?: string }).result).startsWith('Idea ')).toBe(true)
-  const record = [...files].find(([path]) => path.replace(/\\/g, '/').endsWith('docs/project/project.json'))?.[1]
-  expect((JSON.parse(record ?? '{}').ideas as Array<{ text: string }>).map(entry => entry.text)).toEqual(['Plywood'])
-})
-
-test('a slow thumbnail from /idea never replaces a newer concept image', async ($, on) => {
-  const files = new Map<string, string>()
-  const concept = { file: 'docs/project/concept.png', prompt: 'old castle' }
-  // The engine hands the hooks absolute paths, shaped by the platform: match by their end.
-  const find = (path: string) => [...files.keys()].find(key => path.replace(/\\/g, '/').endsWith(key))
-  files.set('docs/project/project.json', JSON.stringify({
-    version: 1, name: 'Desk Shelf', createdAt: '', updatedAt: '', brief: null,
-    plan: [], ideas: [], nextSteps: [], files: [], concept,
-  }))
-  files.set('/downloads/new.png', 'png')
-  let releaseOld: (stdout: string) => void = () => undefined
-  let oldStarted: () => void = () => undefined
-  const started = new Promise<void>(resolve => { oldStarted = resolve })
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('command.register', () => ({ value: { command: 'idea' } }))
-  on('fs.exists', (_, e) => ({ value: find(e.path) !== undefined || e.path.endsWith('concept.png') }))
-  on('fs.read', (_, e) => ({ value: files.get(find(e.path) ?? '') ?? '' }))
-  on('fs.write', (_, e) => {
-    files.set(find(e.path) ?? e.path, e.text)
-    return { value: undefined }
-  })
-  on('session.root', () => ({ value: '/work' }))
-  on('session.info', () => ({ value: { platform: 'windows' } as never }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('clock.after', () => ({ value: undefined }))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
-  on('process.run', async (_, e) => {
-    const fresh = e.argv.includes('-CopyTo')
-    const stdout = fresh ? '4 3 TkVX' : await new Promise<string>(resolve => { releaseOld = resolve; oldStarted() })
-    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
-
-  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
-  await $.command.run(idea(''))
-  await started
-  const savedImage = await $.tool.call({ tool: 'mcp__narsil-idea__save_concept_image', path: '/downloads/new.png', prompt: 'new castle' } as never)
-  expect((savedImage as { result?: string }).result).toBe('Concept image saved as docs/project/concept.png.')
-  releaseOld('4 3 T0xE')
-  await new Promise<void>(resolve => setTimeout(resolve, 50))
-
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  const thumbnail = await ui.find({ type: 'Svg' })
-  expect(String(thumbnail?.props.source).match(/base64,(\w+)/)?.[1]).toBe('TkVX')
-  await ui.unmount()
+  expect(await failing).toBe('failed')
+  expect((await retrying).text?.startsWith('Started "Desk Shelf" in docs/project/.')).toBe(true)
 })
 
 test('the project does not close until it has a plan and next steps, then its ideas go to Anduril', async ($, on) => {
-  const files = new Map<string, string>()
+  const mod = engine(on)
   const tasks: Array<Record<string, unknown>> = []
-  let isPaneClosed = false
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('command.register', () => ({ value: { command: 'idea' } }))
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
-  on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
-    return { value: undefined }
-  })
-  on('session.root', () => ({ value: '/work' }))
-  on('session.info', () => ({ value: { platform: 'linux' } as never }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.close', () => {
-    isPaneClosed = true
-    return { value: undefined }
-  })
   on('tool.call', { tool: 'mcp__anduril__save_task' } as never, (_, e) => {
     tasks.push({ ...(e as Record<string, unknown>) })
     return { result: 'Task saved.' } as never
@@ -275,42 +172,36 @@ test('the project does not close until it has a plan and next steps, then its id
 
   const early = await call('project_mode', { action: 'close' })
   expect(early.startsWith('Not closed: the project still needs a plan and next steps.')).toBe(true)
-  expect(isPaneClosed).toBe(false)
   expect(tasks).toEqual([])
 
   await call('save_plan', { steps: ['Measure the desk', 'Draw the towers'] })
   await call('set_next_steps', { steps: ['Buy plywood'] })
   const closed = await call('project_mode', { action: 'close' })
 
-  expect(closed).toBe('Facilitator mode closed. The record stays in docs/project/.\nSent 2 ideas to Anduril as tasks of the project "Desk Shelf".')
-  expect(isPaneClosed).toBe(true)
+  expect(closed).toBe('Facilitator mode closed. The record stays in docs/project/.\nSent 5 tasks to Anduril under the project "Desk Shelf": 1 next step, 2 plan steps and 2 ideas.')
   expect(tasks.map(task => [task.name, task.project])).toEqual([
+    ['Buy plywood', 'Desk Shelf'],
+    ['Measure the desk', 'Desk Shelf'],
+    ['Draw the towers', 'Desk Shelf'],
     ['Castle towers', 'Desk Shelf'],
     ['Magnetic bases', 'Desk Shelf'],
+  ])
+  expect(tasks.map(task => task.description)).toEqual([
+    'Next step of the project "Desk Shelf" (narsil-idea).',
+    'Plan step 1 of 2 of the project "Desk Shelf" (narsil-idea).',
+    'Plan step 2 of 2 of the project "Desk Shelf" (narsil-idea).',
+    'Idea (open) from the project "Desk Shelf" (narsil-idea).',
+    'Idea (open) from the project "Desk Shelf" (narsil-idea).',
   ])
 
   const again = await call('project_mode', { action: 'close' })
   expect(again).toBe('Facilitator mode closed. The record stays in docs/project/.')
-  expect(tasks.length).toBe(2)
+  expect(tasks.length).toBe(5)
+  expect(mod.spawned.length).toBe(1)
 })
 
 test('/idea cerrar asks Claude to finish the plan first, and forzar closes anyway', async ($, on) => {
-  const files = new Map<string, string>()
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('command.register', () => ({ value: { command: 'idea' } }))
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
-  on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
-    return { value: undefined }
-  })
-  on('session.root', () => ({ value: '/work' }))
-  on('session.info', () => ({ value: { platform: 'linux' } as never }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.close', () => ({ value: undefined }))
-  on('clock.after', () => ({ value: undefined }))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  engine(on)
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   await $.command.run(idea('Desk Shelf'))
@@ -322,22 +213,9 @@ test('/idea cerrar asks Claude to finish the plan first, and forzar closes anywa
 })
 
 test('closing without Anduril keeps the ideas to send next time', async ($, on) => {
-  const files = new Map<string, string>()
+  engine(on)
   let isAndurilUp = false
   const tasks: string[] = []
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('command.register', () => ({ value: { command: 'idea' } }))
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
-  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
-  on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
-    return { value: undefined }
-  })
-  on('session.root', () => ({ value: '/work' }))
-  on('session.info', () => ({ value: { platform: 'linux' } as never }))
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.close', () => ({ value: undefined }))
   on('tool.call', { tool: 'mcp__anduril__save_task' } as never, (_, e) => {
     if (!isAndurilUp) throw new Error('no tool is named mcp__anduril__save_task')
     tasks.push(String((e as { name?: string }).name))
@@ -354,12 +232,70 @@ test('closing without Anduril keeps the ideas to send next time', async ($, on) 
 
   const offline = await call('project_mode', { action: 'close' })
   // A missing tool rejects the call; the reason is the engine's own wording.
-  expect(offline.startsWith('Facilitator mode closed. The record stays in docs/project/.\nAnduril did not take the ideas (')).toBe(true)
+  expect(offline.startsWith('Facilitator mode closed. The record stays in docs/project/.\nAnduril did not take the tasks (')).toBe(true)
   expect(offline.endsWith('); closing again sends them.')).toBe(true)
   expect(tasks).toEqual([])
 
   isAndurilUp = true
   const online = await call('project_mode', { action: 'close' })
-  expect(online).toBe('Facilitator mode closed. The record stays in docs/project/.\nSent 1 idea to Anduril as tasks of the project "Desk Shelf".')
-  expect(tasks).toEqual(['Castle towers'])
+  expect(online).toBe('Facilitator mode closed. The record stays in docs/project/.\nSent 3 tasks to Anduril under the project "Desk Shelf": 1 next step, 1 plan step and 1 idea.')
+  expect(tasks).toEqual(['Buy plywood', 'Measure the desk', 'Castle towers'])
+})
+
+test('a concept image is copied into the record folder', async ($, on) => {
+  const mod = engine(on)
+  mod.files.set('/downloads/castle.png', 'png')
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await $.command.run(idea('Desk Shelf'))
+  const saved = await $.tool.call({ tool: 'mcp__narsil-idea__save_concept_image', path: '/downloads/castle.png', prompt: 'castle' } as never)
+
+  expect((saved as { result?: string }).result).toBe('Concept image saved as docs/project/concept.png.')
+  const copy = mod.opened.find(argv => argv[0] === 'node')
+  expect(copy?.slice(-2)).toEqual(['/downloads/castle.png', '/work/docs/project/concept.png'])
+  expect(JSON.parse(mod.saved('docs/project/project.json') ?? '{}').concept.file).toBe('docs/project/concept.png')
+})
+
+test('closing without sending leaves Anduril alone until a later close sends', async ($, on) => {
+  engine(on)
+  const tasks: string[] = []
+  on('tool.call', { tool: 'mcp__anduril__save_task' } as never, (_, e) => {
+    tasks.push(String((e as { name?: string }).name))
+    return { result: 'Task saved.' } as never
+  })
+  const call = async (tool: string, input: Record<string, unknown>) =>
+    String(((await $.tool.call({ tool: `mcp__narsil-idea__${tool}`, ...input } as never)) as { result?: string }).result)
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await call('project_mode', { action: 'open', name: 'Desk Shelf' })
+  await call('add_idea', { text: 'Castle towers' })
+  await call('save_plan', { steps: ['Measure the desk'] })
+  await call('set_next_steps', { steps: ['Buy plywood'] })
+
+  const quiet = await call('project_mode', { action: 'close', sendToAnduril: false })
+  expect(quiet).toBe('Facilitator mode closed. The record stays in docs/project/.\nNothing was sent to Anduril, as asked; a later close sends it.')
+  expect(tasks).toEqual([])
+
+  const later = await call('project_mode', { action: 'close' })
+  expect(later).toBe('Facilitator mode closed. The record stays in docs/project/.\nSent 3 tasks to Anduril under the project "Desk Shelf": 1 next step, 1 plan step and 1 idea.')
+})
+
+test('/idea cerrar sin enviar closes without Anduril, with forzar too', async ($, on) => {
+  engine(on)
+  const tasks: string[] = []
+  on('tool.call', { tool: 'mcp__anduril__save_task' } as never, (_, e) => {
+    tasks.push(String((e as { name?: string }).name))
+    return { result: 'Task saved.' } as never
+  })
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await $.command.run(idea('Desk Shelf'))
+  await $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text: 'Castle towers' } as never)
+
+  const held = await $.command.run(idea('cerrar sin enviar'))
+  expect(held.text).toBe('"Desk Shelf" still needs a plan and next steps: asking Claude to finish them. /idea cerrar forzar closes anyway.')
+
+  const closed = await $.command.run(idea('cerrar forzar sin enviar'))
+  expect(closed.text).toBe('Facilitator mode closed. The record stays in docs/project/.\nNothing was sent to Anduril, as asked; a later close sends it.')
+  expect(tasks).toEqual([])
 })

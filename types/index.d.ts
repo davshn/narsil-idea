@@ -24,16 +24,13 @@ export type Project = {
   nextSteps: string[]
   files: AttachedFile[]
   concept: ConceptImage | null
-  /** Ids of the ideas already sent to Anduril as tasks, so closing again never repeats them. */
+  /** What closing already sent to Anduril (an idea by its id, a step as next:<text> or plan:<text>), so it never sends it twice. */
   sentToAnduril?: string[]
 }
-
-export type Thumbnail = { width: number; height: number; base64: string }
 
 export type IdeaSession = {
   isActive: boolean
   project: Project | null
-  thumbnail: Thumbnail | null
 }
 
 declare module 'claude-code' {
