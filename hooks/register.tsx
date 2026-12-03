@@ -89,6 +89,9 @@ async function loadProject(io: Io): Promise<Project | null> {
 }
 
 async function saveProject(io: Io, project: Project): Promise<Project> {
+  // Each hook builds its own io (`$` cannot leave the hook), so a new write path
+  // is easy to add outside the queue: this makes the tests catch it.
+  if (!isQueued) throw new Error('project record writes must run through serialized()')
   const saved: Project = { ...project, updatedAt: now() }
   await io.writeText(DATA, JSON.stringify(saved, null, 2) + '\n')
   await io.writeText(DOC, projectMarkdown(saved, true))
@@ -123,9 +126,21 @@ function thumbnailSvg({ width, height, base64 }: Thumbnail): string {
     `<image href="data:image/jpeg;base64,${base64}" width="${width}" height="${height}"/></svg>`
 }
 
-async function refreshThumbnail(io: Io, project: Project): Promise<void> {
-  const thumbnail = project.concept ? await makeThumbnail(io, project.concept.file).catch(() => null) : null
+// Each thumbnail write takes a ticket; a slow refresh whose ticket is no longer
+// the latest finds a newer image already shown and drops its own.
+let thumbnailTicket = 0
+
+async function setThumbnail(io: Io, ticket: number, thumbnail: Thumbnail | null): Promise<void> {
+  if (ticket !== thumbnailTicket) return
   await io.setState(state => ({ ...state, thumbnail }))
+}
+
+// Runs beside the queue, not in it: building the preview can take seconds and
+// changes nothing but the preview.
+async function refreshThumbnail(io: Io, project: Project): Promise<void> {
+  const ticket = ++thumbnailTicket
+  const thumbnail = project.concept ? await makeThumbnail(io, project.concept.file).catch(() => null) : null
+  await setThumbnail(io, ticket, thumbnail)
 }
 
 type ToolDone = { project: Project; message: string }
@@ -221,9 +236,10 @@ const TOOLS: readonly IdeaTool[] = [
       if (!IMAGE_FILE.test(path)) throw new Error('the image must be a png, jpg or webp file')
       if (!(await io.exists(path))) throw new Error(`no file at ${path}`)
       const file = `${DIR}/concept.${extension(path)}`
+      const ticket = ++thumbnailTicket
       const thumbnail = await makeThumbnail(io, file, path)
       const saved = await saveProject(io, { ...project, concept: { file, prompt: text(input.prompt) } })
-      await io.setState(state => ({ ...state, thumbnail }))
+      await setThumbnail(io, ticket, thumbnail)
       return { project: saved, message: `Concept image saved as ${file}.` }
     },
   },
@@ -250,6 +266,23 @@ const MODE_TOOL = {
   },
 }
 let registered: Array<() => Promise<void>> = []
+
+// Every change reads the whole record, edits it and writes it back, so two
+// calls at once would each write over the other. They take turns here instead.
+let queue: Promise<unknown> = Promise.resolve()
+let isQueued = false
+function serialized<T>(work: () => Promise<T>): Promise<T> {
+  const run = queue.then(async () => {
+    isQueued = true
+    try {
+      return await work()
+    } finally {
+      isQueued = false
+    }
+  })
+  queue = run.catch(() => undefined)
+  return run
+}
 
 // Older engines answer a registration without dispose: the tool then stays
 // listed until the session ends and answers from the saved record.
@@ -378,9 +411,11 @@ export const register: Register = on => {
     }
     const args = e.args.trim()
     const word = args.toLowerCase()
-    if (CLOSE_WORDS.has(word)) return closeProject(io)
-    if (IMAGE_WORDS.has(word)) return requestImage(io)
-    return openProject(io, args)
+    return serialized(() => {
+      if (CLOSE_WORDS.has(word)) return closeProject(io)
+      if (IMAGE_WORDS.has(word)) return requestImage(io)
+      return openProject(io, args)
+    })
   })
 
   on('tool.run', { tool: 'mcp__narsil-idea__project_mode' as never }, async ($, e) => {
@@ -408,12 +443,14 @@ export const register: Register = on => {
     }
     const input = e as unknown as Record<string, unknown>
     try {
-      const done = text(input.action) === 'close' ? await closeProject(io) : await openProject(io, text(input.name))
-      const state = await io.state()
-      const message = state.isActive && state.project
-        ? `${done.text}\nFacilitator mode is on from now on: greet briefly, say what is saved, and ask your first question.\n\n${facilitator(state.project)}`
-        : done.text ?? ''
-      return { result: message }
+      return await serialized(async () => {
+        const done = text(input.action) === 'close' ? await closeProject(io) : await openProject(io, text(input.name))
+        const state = await io.state()
+        const message = state.isActive && state.project
+          ? `${done.text}\nFacilitator mode is on from now on: greet briefly, say what is saved, and ask your first question.\n\n${facilitator(state.project)}`
+          : done.text ?? ''
+        return { result: message }
+      })
     } catch (error) {
       return { deny: `narsil-idea: ${error instanceof Error ? error.message : String(error)}` }
     }
@@ -443,15 +480,17 @@ export const register: Register = on => {
         closePane: async () => undefined,
         submit: async () => undefined,
       }
-      const state = await io.state()
-      const project = state.project ?? (await loadProject(io))
-      if (!project) return { deny: 'No narsil-idea project is open here. Start one with project_mode when the person asks for it.' }
-      try {
-        const done = await tool.run(io, project, e as unknown as Record<string, unknown>)
-        return { result: done.message }
-      } catch (error) {
-        return { deny: `narsil-idea: ${error instanceof Error ? error.message : String(error)}` }
-      }
+      return serialized(async () => {
+        const state = await io.state()
+        const project = state.project ?? (await loadProject(io))
+        if (!project) return { deny: 'No narsil-idea project is open here. Start one with project_mode when the person asks for it.' }
+        try {
+          const done = await tool.run(io, project, e as unknown as Record<string, unknown>)
+          return { result: done.message }
+        } catch (error) {
+          return { deny: `narsil-idea: ${error instanceof Error ? error.message : String(error)}` }
+        }
+      })
     })
   }
 
