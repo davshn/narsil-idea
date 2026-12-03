@@ -38,9 +38,16 @@ Or use the command:
 | `/idea <project name>` | Starts a project in this folder and turns facilitator mode on. |
 | `/idea` | Resumes the project saved in this folder. |
 | `/idea imagen` | Asks Claude to generate the concept image in Gemini with Claude in Chrome and download it. |
-| `/idea cerrar` | Turns facilitator mode off. The record stays. |
+| `/idea cerrar` | Turns facilitator mode off once the project has a plan and next steps; until then, Claude is asked to finish them. The record stays. |
+| `/idea cerrar forzar` | Turns facilitator mode off even without a plan or next steps. |
+
+Claude works in stages: the brief, then ideas (proposed, chosen or discarded), then a plan built from the chosen ideas, then next steps. The project is not finished until the plan and next steps are saved.
 
 While the mode is on, Claude records everything through the mod's tools: `save_brief`, `save_plan`, `add_idea`, `set_idea_status`, `set_next_steps`, `attach_file`, `save_concept_image` and `get_project`. Only `project_mode` is listed when the mode is off.
+
+## Anduril
+
+When the mode closes, every open or chosen idea is added to Anduril's to-do list ("Pendientes") as a task of a project with the same name. Discarded ideas are left out, and an idea is never sent twice. Without Anduril connected the mode still closes, and the ideas are sent the next time it closes.
 
 ## Where the record lives
 
@@ -50,6 +57,7 @@ While the mode is on, Claude records everything through the mod's tools: `save_b
 
 - The concept image needs Claude in Chrome and a signed-in Gemini web session.
 - The pane's thumbnail is built with PowerShell on Windows; elsewhere the pane links to the image instead.
+- Sending ideas as tasks needs Anduril's MCP server (`mcp__anduril__save_task`); it is optional.
 
 ## Development
 
