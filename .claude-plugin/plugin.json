@@ -1,0 +1,8 @@
+{
+  "name": "narsil-idea",
+  "version": "0.1.0",
+  "description": "A proactive project facilitator: /idea keeps a brief, plan, ideas, next steps, files and a concept image beside the chat",
+  "author": { "name": "Davshn" },
+  "license": "GPL-3.0-or-later",
+  "types": "./types/index.d.ts"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "narsil-idea",
+  "description": "Narsil Idea, a proactive project facilitator for Claude Code",
+  "owner": { "name": "Davshn" },
+  "plugins": [{ "name": "narsil-idea", "source": "./" }]
+}
