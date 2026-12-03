@@ -1,16 +1,16 @@
 import { atom, read, update } from 'claude-code'
 import type { CommandRunResult, Register } from 'claude-code'
 
-import type { Idea, IdeaSession, IdeaStatus, Project, Thumbnail } from '../types'
+import type { Idea, IdeaSession, IdeaStatus, Project } from '../types'
 
 const PLUGIN = 'narsil-idea'
-const PANE = 'narsil-idea'
 const DIR = 'docs/project'
 const DATA = `${DIR}/project.json`
 const DOC = `${DIR}/PROJECT.md`
-const SVG_LIMIT = 131_072
 const CLOSE_WORDS = new Set(['cerrar', 'close'])
 const FORCE_WORDS = new Set(['forzar', 'force'])
+// After /idea cerrar: close without sending anything to Anduril (a test project, say).
+const QUIET = /\b(sin enviar|no enviar|no send)\b/
 // Anduril's to-do list ("Pendientes"): a task's project groups it, and a new name starts a new project.
 const ANDURIL_TASK = 'mcp__anduril__save_task'
 const IMAGE_WORDS = new Set(['imagen', 'image'])
@@ -21,8 +21,8 @@ const STATUS_MARK: Record<IdeaStatus, string> = { open: '○', chosen: '✓', di
 // version stored, which outlives a reload.
 const session = atom(
   { plugin: 'narsil-idea', key: 'session' } as const,
-  { isActive: false, project: null, thumbnail: null } as IdeaSession,
-  { shape: 'session-1' },
+  { isActive: false, project: null } as IdeaSession,
+  { shape: 'session-2' },
 )
 
 const now = () => new Date().toISOString()
@@ -74,14 +74,12 @@ type Io = {
   readText: (path: string) => Promise<string>
   writeText: (path: string, data: string) => Promise<void>
   root: () => Promise<string>
-  platform: () => Promise<string | undefined>
   run: (argv: readonly string[]) => Promise<{ exitCode: number; stdout: string }>
-  pluginRoot: string
   state: () => Promise<IdeaSession>
   setState: (change: (state: IdeaSession) => IdeaSession) => Promise<void>
   registerTool: (tool: IdeaTool) => Promise<() => Promise<void>>
-  openPane: (title: string) => Promise<void>
-  closePane: () => Promise<void>
+  startDashboard: () => Promise<Dashboard>
+  openBrowser: (url: string) => Promise<void>
   submit: (text: string) => Promise<void>
   callTool: (input: Record<string, unknown>) => Promise<{ deny?: string }>
 }
@@ -103,48 +101,63 @@ async function saveProject(io: Io, project: Project): Promise<Project> {
   return saved
 }
 
-// Copies `from` to the project's `file` first when given, then returns a small
-// JPEG of `file` for the pane. The copy fails loudly; a thumbnail never does.
-async function makeThumbnail(io: Io, file: string, from = ''): Promise<Thumbnail | null> {
+// `$.fs` writes text only, so the image is copied by Node, which the dashboard needs anyway.
+async function copyImage(io: Io, from: string, file: string): Promise<void> {
   const target = `${await io.root()}/${file}`
-  if ((await io.platform()) !== 'windows') {
-    if (from && (await io.run(['cp', from, target])).exitCode !== 0) throw new Error(`could not copy ${from}`)
-    return null
-  }
-  const script = `${io.pluginRoot}/hooks/thumbnail.ps1`
-  const argv = from
-    ? ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Path', from, '-CopyTo', target]
-    : ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Path', target]
-  const ran = await io.run(argv)
-  if (ran.exitCode !== 0) {
-    if (from && !(await io.exists(file))) throw new Error(`could not copy ${from}`)
-    return null
-  }
-  const [width, height, base64] = ran.stdout.trim().split(' ')
-  const thumbnail = { width: Number(width), height: Number(height), base64: base64 ?? '' }
-  return thumbnail.base64 && thumbnailSvg(thumbnail).length <= SVG_LIMIT ? thumbnail : null
+  const ran = await io.run(['node', '-e', 'require("fs").copyFileSync(process.argv[1], process.argv[2])', from, target])
+  if (ran.exitCode !== 0) throw new Error(`could not copy ${from}`)
 }
 
-function thumbnailSvg({ width, height, base64 }: Thumbnail): string {
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">` +
-    `<image href="data:image/jpeg;base64,${base64}" width="${width}" height="${height}"/></svg>`
+// The dashboard: a Node server (dashboard/server.mjs) that serves this folder's
+// record to the browser and tells the page when it changes. It lives as long as
+// the mode is on, or until the module reloads; a page left open reconnects on its own.
+type Dashboard = { url: string; stop: () => void }
+let dashboard: Dashboard | null = null
+
+// The same folder asks for the same port, so a page left open finds the server
+// again after a reload; a busy port makes the server take another.
+function portFor(root: string): number {
+  let hash = 0
+  for (const char of root.toLowerCase()) hash = (hash * 31 + char.charCodeAt(0)) >>> 0
+  return 41_000 + (hash % 1000)
 }
 
-// Each thumbnail write takes a ticket; a slow refresh whose ticket is no longer
-// the latest finds a newer image already shown and drops its own.
-let thumbnailTicket = 0
+type ServerPiece = { stream: string; text: string }
+type ServerStream = AsyncIterable<ServerPiece> & { return?: () => unknown }
 
-async function setThumbnail(io: Io, ticket: number, thumbnail: Thumbnail | null): Promise<void> {
-  if (ticket !== thumbnailTicket) return
-  await io.setState(state => ({ ...state, thumbnail }))
+// Resolves once the server prints its port; keeps reading its output for its life.
+function watchServer(child: ServerStream): Promise<Dashboard> {
+  return new Promise((resolve, reject) => {
+    let started: Dashboard | null = null
+    let errors = ''
+    void (async () => {
+      try {
+        for await (const piece of child) {
+          if (piece.stream === 'stderr') errors = (errors + piece.text).slice(-400)
+          const port: string | undefined = started ? undefined : piece.text.match(/listening (\d+)/)?.[1]
+          if (port) {
+            started = { url: `http://127.0.0.1:${port}/`, stop: () => void child.return?.() }
+            resolve(started)
+          }
+        }
+        if (!started) reject(new Error(errors.trim() || 'the dashboard server stopped before it started'))
+      } catch (error) {
+        if (!started) reject(error)
+      }
+      if (started && dashboard === started) dashboard = null
+    })()
+  })
 }
 
-// Runs beside the queue, not in it: building the preview can take seconds and
-// changes nothing but the preview.
-async function refreshThumbnail(io: Io, project: Project): Promise<void> {
-  const ticket = ++thumbnailTicket
-  const thumbnail = project.concept ? await makeThumbnail(io, project.concept.file).catch(() => null) : null
-  await setThumbnail(io, ticket, thumbnail)
+async function showDashboard(io: Io, open: boolean): Promise<string> {
+  dashboard ??= await io.startDashboard()
+  if (open) await io.openBrowser(dashboard.url)
+  return dashboard.url
+}
+
+function stopDashboard(): void {
+  dashboard?.stop()
+  dashboard = null
 }
 
 type ToolDone = { project: Project; message: string }
@@ -233,17 +246,15 @@ const TOOLS: readonly IdeaTool[] = [
   },
   {
     name: 'save_concept_image',
-    description: 'Copy a generated concept image (png, jpg or webp, usually just downloaded from Gemini) into the project and show it in the panel.',
+    description: 'Copy a generated concept image (png, jpg or webp, usually just downloaded from Gemini) into the project and show it at the center of the dashboard.',
     inputSchema: { type: 'object', properties: { path: STRING, prompt: STRING }, required: ['path', 'prompt'] },
     run: async (io, project, input) => {
       const path = text(input.path)
       if (!IMAGE_FILE.test(path)) throw new Error('the image must be a png, jpg or webp file')
       if (!(await io.exists(path))) throw new Error(`no file at ${path}`)
       const file = `${DIR}/concept.${extension(path)}`
-      const ticket = ++thumbnailTicket
-      const thumbnail = await makeThumbnail(io, file, path)
+      await copyImage(io, path, file)
       const saved = await saveProject(io, { ...project, concept: { file, prompt: text(input.prompt) } })
-      await setThumbnail(io, ticket, thumbnail)
       return { project: saved, message: `Concept image saved as ${file}.` }
     },
   },
@@ -262,10 +273,10 @@ const toolName = (name: string) => `mcp__${PLUGIN}__${name}`
 // mode on or off without the slash command.
 const MODE_TOOL = {
   name: 'project_mode',
-  description: 'narsil-idea: Turn the project facilitator mode on or off for this folder. Call it when the person asks in their own words to start, open, resume or ideate a project (for example "abre el modo idea para Estantería", "quiero idear un proyecto", "retoma el proyecto"), or to leave or close that mode. action "open" with the project name to start one (omit name to resume the one saved here); action "close" to leave: it refuses while the plan or next steps are missing, and sends the open and chosen ideas to Anduril as tasks of the project. force: true closes anyway, only when the person insists.',
+  description: 'narsil-idea: Turn the project facilitator mode on or off for this folder. Call it when the person asks in their own words to start, open, resume or ideate a project (for example "abre el modo idea para Estantería", "quiero idear un proyecto", "retoma el proyecto"), or to leave or close that mode. action "open" with the project name to start one (omit name to resume the one saved here); action "close" to leave: it refuses while the plan or next steps are missing, and sends the next steps, the plan steps and the open and chosen ideas to Anduril as tasks of the project. force: true closes anyway, only when the person insists. sendToAnduril: false closes without sending anything, only when the person asks not to send (for example a test project); a later close sends it.',
   inputSchema: {
     type: 'object',
-    properties: { action: { type: 'string', enum: ['open', 'close'] }, name: { type: 'string' }, force: { type: 'boolean' } },
+    properties: { action: { type: 'string', enum: ['open', 'close'] }, name: { type: 'string' }, force: { type: 'boolean' }, sendToAnduril: { type: 'boolean' } },
     required: ['action'],
   },
 }
@@ -320,7 +331,7 @@ function facilitator(project: Project): string {
     '- Work in stages and say when you move on: 1) the brief, 2) ideas, proposed and collected, then chosen or discarded with set_idea_status, 3) a plan of ordered steps built from the chosen ideas, 4) next steps: the few concrete actions that come right after this conversation.',
     '- The project is not finished until a plan and next steps are saved. When the person wants to stop before that, draft both from what is already agreed and ask to save them.',
     '- After each saved decision, check that the next steps still say what comes next, and update them with set_next_steps when they do not.',
-    `- To leave the mode call project_mode with action "close". It refuses while the plan or next steps are missing; pass force: true only when the person insists on leaving without them. Closing sends the open and chosen ideas to Anduril as tasks of the project "${project.name}".`,
+    `- To leave the mode call project_mode with action "close". It refuses while the plan or next steps are missing; pass force: true only when the person insists on leaving without them. Closing sends the next steps, the plan steps and the open and chosen ideas to Anduril as tasks of the project "${project.name}", each once; pass sendToAnduril: false only when the person asks not to send them.`,
     missing.length > 0 ? `- Still missing before the project can close: ${missing.join(' and ')}.` : '- The plan and next steps are saved: the project can close.',
     '- Keep the record current only through the narsil-idea tools (save_brief, save_plan, add_idea, set_idea_status, set_next_steps, attach_file, save_concept_image, get_project). Never edit docs/project/ by hand.',
     '- Do not write product code in this mode unless the person explicitly asks for it.',
@@ -347,12 +358,15 @@ async function openProject(io: Io, name: string): Promise<CommandRunResult> {
   const project = existing ?? (await saveProject(io, emptyProject(name)))
   await io.setState(state => ({ ...state, isActive: true, project }))
   await registerTools(io)
-  await io.openPane(project.name)
-  void refreshThumbnail(io, project)
+  // The record is saved and the mode is on either way: a dashboard that cannot start is only reported.
+  const shown = await showDashboard(io, true).then(
+    url => `Dashboard: ${url}`,
+    error => `The dashboard did not open (${error instanceof Error ? error.message : String(error)}); the record is in ${DOC}.`,
+  )
   void io.submit(existing
     ? `Narsil Idea: resume facilitating the project "${project.name}".`
     : `Narsil Idea: start facilitating the new project "${project.name}".`)
-  return { text: `${existing ? 'Resumed' : 'Started'} "${project.name}" in ${DIR}/.` }
+  return { text: `${existing ? 'Resumed' : 'Started'} "${project.name}" in ${DIR}/.\n${shown}` }
 }
 
 async function requestImage(io: Io): Promise<CommandRunResult> {
@@ -364,52 +378,83 @@ async function requestImage(io: Io): Promise<CommandRunResult> {
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
 
-// Sends each open or chosen idea not sent before as an Anduril task of the
-// project. Anduril is optional: without it the ideas wait for the next close.
-async function sendIdeasToAnduril(io: Io, project: Project): Promise<string> {
+type TaskKind = 'next step' | 'plan step' | 'idea'
+type OutgoingTask = { key: string; kind: TaskKind; name: string; description: string }
+
+// What closing hands to Anduril, most actionable first: the next steps, the plan
+// in order, then the open and chosen ideas. Each has a key in sentToAnduril
+// (an idea by its id, a step by its text), so closing again sends only what is new.
+function tasksFor(project: Project): OutgoingTask[] {
+  const of = `of the project "${project.name}" (narsil-idea).`
+  return [
+    ...project.nextSteps.map(step => ({ key: `next:${step}`, kind: 'next step' as const, name: step, description: `Next step ${of}` })),
+    ...project.plan.map((step, index) => ({
+      key: `plan:${step}`,
+      kind: 'plan step' as const,
+      name: step,
+      description: `Plan step ${index + 1} of ${project.plan.length} ${of}`,
+    })),
+    ...project.ideas
+      .filter(entry => entry.status !== 'discarded')
+      .map(entry => ({ key: entry.id, kind: 'idea' as const, name: entry.text, description: `Idea (${entry.status}) from the project "${project.name}" (narsil-idea).` })),
+  ]
+}
+
+function listing(parts: string[]): string {
+  return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}` : parts.join('')
+}
+
+// Sends each task not sent before to Anduril under the project's name.
+// Anduril is optional: without it the tasks wait for the next close.
+async function sendToAnduril(io: Io, project: Project): Promise<string> {
   const sent = new Set(project.sentToAnduril ?? [])
-  const pending = project.ideas.filter(entry => entry.status !== 'discarded' && !sent.has(entry.id))
+  const pending = tasksFor(project).filter(task => !sent.has(task.key))
   if (pending.length === 0) return ''
+  const counts: Record<TaskKind, number> = { 'next step': 0, 'plan step': 0, idea: 0 }
   let failure = ''
-  for (const entry of pending) {
+  for (const task of pending) {
     try {
-      const done = await io.callTool({
-        tool: ANDURIL_TASK,
-        name: entry.text,
-        project: project.name,
-        description: `${entry.status === 'chosen' ? 'Chosen' : 'Open'} idea from the project "${project.name}" (narsil-idea).`,
-      })
+      const done = await io.callTool({ tool: ANDURIL_TASK, name: task.name, project: project.name, description: task.description })
       if (done.deny) failure = done.deny
-      else sent.add(entry.id)
+      else {
+        sent.add(task.key)
+        counts[task.kind]++
+      }
     } catch (error) {
       failure = error instanceof Error ? error.message : String(error)
     }
     if (failure) break
   }
-  const count = sent.size - (project.sentToAnduril ?? []).length
+  const count = counts['next step'] + counts['plan step'] + counts.idea
   if (count > 0) await saveProject(io, { ...project, sentToAnduril: [...sent] })
-  const lines = count > 0 ? [`Sent ${plural(count, 'idea')} to Anduril as tasks of the project "${project.name}".`] : []
-  if (failure) lines.push(`Anduril did not take ${count > 0 ? 'the rest of the ideas' : 'the ideas'} (${failure}); closing again sends them.`)
+  const parts = (Object.keys(counts) as TaskKind[]).filter(kind => counts[kind] > 0).map(kind => plural(counts[kind], kind))
+  const lines = count > 0 ? [`Sent ${plural(count, 'task')} to Anduril under the project "${project.name}": ${listing(parts)}.`] : []
+  if (failure) lines.push(`Anduril did not take ${count > 0 ? 'the rest of the tasks' : 'the tasks'} (${failure}); closing again sends them.`)
   return lines.join('\n')
 }
 
 type Closing = { isClosed: boolean; text: string; missing: string[] }
 
-async function closeProject(io: Io, force: boolean): Promise<Closing> {
+async function closeProject(io: Io, force: boolean, send = true): Promise<Closing> {
   const project = (await io.state()).project ?? (await loadProject(io))
   const missing = project ? missingToClose(project) : []
   if (project && missing.length > 0 && !force) return { isClosed: false, text: '', missing }
-  const sent = project ? await sendIdeasToAnduril(io, project) : ''
+  const sent = !project ? '' : send ? await sendToAnduril(io, project) : 'Nothing was sent to Anduril, as asked; a later close sends it.'
   await io.setState(state => ({ ...state, isActive: false }))
   await disposeTools()
-  await io.closePane()
+  stopDashboard()
   return { isClosed: true, text: ['Facilitator mode closed. The record stays in docs/project/.', sent].filter(Boolean).join('\n'), missing }
 }
 
-function fileUrl(root: string, file: string): string {
-  const path = `${root}/${file}`.replace(/\\/g, '/')
-  return `file:///${path.replace(/^\/+/, '')}`
+// The person's default browser, without a shell: the URL is never parsed as a command.
+function browserCommand(platform: string | undefined, url: string): string[] {
+  if (platform === 'windows') return ['rundll32', 'url.dll,FileProtocolHandler', url]
+  if (platform === 'macos') return ['open', url]
+  if (platform === 'wsl') return ['explorer.exe', url]
+  return ['xdg-open', url]
 }
+
+const serverArgv = (pluginRoot: string, root: string) => ['node', `${pluginRoot}/dashboard/server.mjs`, root, String(portFor(root))]
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -433,7 +478,13 @@ export const register: Register = on => {
           registered.push(disposer(registration))
         }
       }
-      void $.ui.open({ id: PANE, title: state.project.name })
+      // A reload stops the server with the module: start it again on the same port,
+      // where a page left open reconnects. The browser opens only from /idea.
+      if (!dashboard) {
+        const root = await $.session.root()
+        void watchServer($.process.spawn({ argv: serverArgv($.plugin.root, root) }) as never)
+          .then(started => { dashboard ??= started }, () => undefined)
+      }
     }
     return next(e)
   })
@@ -444,9 +495,7 @@ export const register: Register = on => {
       readText: path => $.fs.read(path),
       writeText: (path, data) => $.fs.write(path, data),
       root: () => $.session.root(),
-      platform: async () => (await $.session.info()).platform,
       run: argv => $.process.run(argv, { timeoutMs: 30_000 }),
-      pluginRoot: $.plugin.root,
       state: () => read($, session),
       setState: async change => { await update($, session, change) },
       registerTool: async tool => disposer(await $.tool.register({
@@ -456,17 +505,17 @@ export const register: Register = on => {
         isDeferred: false,
         ...(tool.isReadOnly ? { isReadOnly: true as const } : {}),
       })),
-      openPane: async title => { await $.ui.open({ id: PANE, title }) },
-      closePane: () => $.ui.close({ id: PANE }),
+      startDashboard: async () => watchServer($.process.spawn({ argv: serverArgv($.plugin.root, await $.session.root()) }) as never),
+      openBrowser: async url => { await $.process.run(browserCommand((await $.session.info()).platform, url), { timeoutMs: 10_000 }) },
       // A command.run hook holds the turn a submit would wait on: send it once the hook has returned.
       submit: async text => { $.clock.after(50, () => { void $.prompt.submit({ text }) }) },
       callTool: async input => await $.tool.call(input as never),
     }
     const args = e.args.trim()
-    const [word = '', option = ''] = args.toLowerCase().split(/\s+/)
+    const [word = '', ...options] = args.toLowerCase().split(/\s+/)
     return serialized(async () => {
       if (CLOSE_WORDS.has(word)) {
-        const closing = await closeProject(io, FORCE_WORDS.has(option))
+        const closing = await closeProject(io, options.some(option => FORCE_WORDS.has(option)), !QUIET.test(options.join(' ')))
         if (closing.isClosed) return { text: closing.text }
         const name = (await io.state()).project?.name ?? ''
         void io.submit(`Narsil Idea (/idea cerrar): the person wants to close "${name}", which still needs ${closing.missing.join(' and ')}. Draft them from what is agreed, ask to save them, then close with project_mode.`)
@@ -483,9 +532,7 @@ export const register: Register = on => {
       readText: path => $.fs.read(path),
       writeText: (path, data) => $.fs.write(path, data),
       root: () => $.session.root(),
-      platform: async () => (await $.session.info()).platform,
       run: argv => $.process.run(argv, { timeoutMs: 30_000 }),
-      pluginRoot: $.plugin.root,
       state: () => read($, session),
       setState: async change => { await update($, session, change) },
       registerTool: async tool => disposer(await $.tool.register({
@@ -495,8 +542,8 @@ export const register: Register = on => {
         isDeferred: false,
         ...(tool.isReadOnly ? { isReadOnly: true as const } : {}),
       })),
-      openPane: async title => { await $.ui.open({ id: PANE, title }) },
-      closePane: () => $.ui.close({ id: PANE }),
+      startDashboard: async () => watchServer($.process.spawn({ argv: serverArgv($.plugin.root, await $.session.root()) }) as never),
+      openBrowser: async url => { await $.process.run(browserCommand((await $.session.info()).platform, url), { timeoutMs: 10_000 }) },
       // The model is already in its turn: it goes on from the tool's result.
       submit: async () => undefined,
       callTool: async input => await $.tool.call(input as never),
@@ -505,7 +552,7 @@ export const register: Register = on => {
     try {
       return await serialized(async () => {
         if (text(input.action) === 'close') {
-          const closing = await closeProject(io, input.force === true)
+          const closing = await closeProject(io, input.force === true, input.sendToAnduril !== false)
           return {
             result: closing.isClosed
               ? closing.text
@@ -538,14 +585,12 @@ export const register: Register = on => {
         readText: path => $.fs.read(path),
         writeText: (path, data) => $.fs.write(path, data),
         root: () => $.session.root(),
-        platform: async () => (await $.session.info()).platform,
         run: argv => $.process.run(argv, { timeoutMs: 30_000 }),
-        pluginRoot: $.plugin.root,
         state: () => read($, session),
         setState: async change => { await update($, session, change) },
         registerTool: async () => { throw new Error('tools register from /idea') },
-        openPane: async () => undefined,
-        closePane: async () => undefined,
+        startDashboard: async () => { throw new Error('the dashboard starts from /idea') },
+        openBrowser: async () => undefined,
         submit: async () => undefined,
         callTool: async () => { throw new Error('only closing calls other tools') },
       }
@@ -562,25 +607,4 @@ export const register: Register = on => {
       })
     })
   }
-
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const elements = $.ui.resolve(e)
-    const { Box, Text, Markdown } = elements
-    const Svg = 'Svg' in elements ? elements.Svg : undefined
-    const state = await read($, session)
-    const project = state.project
-    if (!project) return <Text dimColor>Run /idea {'<project name>'} to start a project.</Text>
-    const concept = project.concept
-    const root = concept ? await $.session.root() : ''
-    return (
-      <Box flexDirection="column" gap={1}>
-        <Markdown text={projectMarkdown(project, false)} />
-        {concept && Svg && state.thumbnail && (
-          <Svg source={thumbnailSvg(state.thumbnail)} alt={`Concept image: ${concept.prompt}`} width={Math.min(state.thumbnail.width, 360)} />
-        )}
-        {concept && <Markdown text={`[Open concept image](${fileUrl(root, concept.file)})`} />}
-        {!state.isActive && <Text dimColor>Facilitator mode is off. Run /idea to resume.</Text>}
-      </Box>
-    )
-  })
 }

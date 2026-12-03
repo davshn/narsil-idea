@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#020809">
+  <title>Narsil Idea</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="project-header">
+    <p class="breadcrumb">Narsil Idea /</p>
+    <h1 id="projectName">Loading…</h1>
+    <p id="updated" class="updated"></p>
+  </header>
+  <p id="connection" class="connection" data-state="connecting" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="connectionLabel">Connecting…</span></p>
+  <p id="closeGate" class="close-gate" role="status" aria-live="polite" hidden></p>
+
+  <a id="orb" class="orb" target="_blank" rel="noopener" aria-label="Concept image">
+    <canvas id="orbCanvas" aria-hidden="true"></canvas>
+    <img id="concept" alt="" hidden>
+  </a>
+
+  <main id="board" class="board" aria-label="Project record">
+    <svg id="links" class="links" aria-hidden="true"></svg>
+    <section class="panel panel-brief" data-panel="brief" aria-labelledby="briefTitle">
+      <header class="panel-heading"><h2 id="briefTitle">Project brief</h2></header>
+      <div id="brief" class="panel-body"></div>
+    </section>
+    <section class="panel panel-files" data-panel="files" aria-labelledby="filesTitle">
+      <header class="panel-heading"><h2 id="filesTitle">Files</h2></header>
+      <div id="files" class="panel-body"></div>
+    </section>
+    <section class="panel panel-ideas" data-panel="ideas" aria-labelledby="ideasTitle">
+      <header class="panel-heading"><h2 id="ideasTitle">Ideas</h2><span id="ideasCount" class="count"></span></header>
+      <div id="ideas" class="panel-body"></div>
+    </section>
+    <section class="panel panel-plan" data-panel="plan" aria-labelledby="planTitle">
+      <header class="panel-heading"><h2 id="planTitle">Project plan</h2></header>
+      <div id="plan" class="panel-body"></div>
+    </section>
+    <section class="panel panel-tasks" data-panel="tasks" aria-labelledby="tasksTitle">
+      <header class="panel-heading"><h2 id="tasksTitle">Next steps</h2></header>
+      <div id="tasks" class="panel-body"></div>
+    </section>
+  </main>
+</body>
+</html>
