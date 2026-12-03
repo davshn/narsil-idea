@@ -89,6 +89,9 @@ async function loadProject(io: Io): Promise<Project | null> {
 }
 
 async function saveProject(io: Io, project: Project): Promise<Project> {
+  // Each hook builds its own io (`$` cannot leave the hook), so a new write path
+  // is easy to add outside the queue: this makes the tests catch it.
+  if (!isQueued) throw new Error('project record writes must run through serialized()')
   const saved: Project = { ...project, updatedAt: now() }
   await io.writeText(DATA, JSON.stringify(saved, null, 2) + '\n')
   await io.writeText(DOC, projectMarkdown(saved, true))
@@ -123,9 +126,21 @@ function thumbnailSvg({ width, height, base64 }: Thumbnail): string {
     `<image href="data:image/jpeg;base64,${base64}" width="${width}" height="${height}"/></svg>`
 }
 
-async function refreshThumbnail(io: Io, project: Project): Promise<void> {
-  const thumbnail = project.concept ? await makeThumbnail(io, project.concept.file).catch(() => null) : null
+// Each thumbnail write takes a ticket; a slow refresh whose ticket is no longer
+// the latest finds a newer image already shown and drops its own.
+let thumbnailTicket = 0
+
+async function setThumbnail(io: Io, ticket: number, thumbnail: Thumbnail | null): Promise<void> {
+  if (ticket !== thumbnailTicket) return
   await io.setState(state => ({ ...state, thumbnail }))
+}
+
+// Runs beside the queue, not in it: building the preview can take seconds and
+// changes nothing but the preview.
+async function refreshThumbnail(io: Io, project: Project): Promise<void> {
+  const ticket = ++thumbnailTicket
+  const thumbnail = project.concept ? await makeThumbnail(io, project.concept.file).catch(() => null) : null
+  await setThumbnail(io, ticket, thumbnail)
 }
 
 type ToolDone = { project: Project; message: string }
@@ -221,9 +236,10 @@ const TOOLS: readonly IdeaTool[] = [
       if (!IMAGE_FILE.test(path)) throw new Error('the image must be a png, jpg or webp file')
       if (!(await io.exists(path))) throw new Error(`no file at ${path}`)
       const file = `${DIR}/concept.${extension(path)}`
+      const ticket = ++thumbnailTicket
       const thumbnail = await makeThumbnail(io, file, path)
       const saved = await saveProject(io, { ...project, concept: { file, prompt: text(input.prompt) } })
-      await io.setState(state => ({ ...state, thumbnail }))
+      await setThumbnail(io, ticket, thumbnail)
       return { project: saved, message: `Concept image saved as ${file}.` }
     },
   },
@@ -254,8 +270,16 @@ let registered: Array<() => Promise<void>> = []
 // Every change reads the whole record, edits it and writes it back, so two
 // calls at once would each write over the other. They take turns here instead.
 let queue: Promise<unknown> = Promise.resolve()
+let isQueued = false
 function serialized<T>(work: () => Promise<T>): Promise<T> {
-  const run = queue.then(work)
+  const run = queue.then(async () => {
+    isQueued = true
+    try {
+      return await work()
+    } finally {
+      isQueued = false
+    }
+  })
   queue = run.catch(() => undefined)
   return run
 }

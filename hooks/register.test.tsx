@@ -1,5 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 
+// The test runner has timers; the mod's types leave them out because the module itself has none.
+declare const setTimeout: (run: () => void, ms: number) => unknown
+
 const PANE = {
   plugin: 'narsil-idea',
   component: 'Pane',
@@ -127,4 +130,111 @@ test('parallel record changes keep every change', async ($, on) => {
   const record = [...files].find(([path]) => path.replace(/\\/g, '/').endsWith('docs/project/project.json'))?.[1]
   const ideas = (JSON.parse(record ?? '{}').ideas as Array<{ text: string }>).map(idea => idea.text).sort()
   expect(ideas).toEqual(['LED strip', 'Magnets', 'Plywood'])
+})
+
+test('changes sent while /idea is still opening the project wait for it', async ($, on) => {
+  const files = new Map<string, string>()
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'idea' } }))
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('session.root', () => ({ value: '/work' }))
+  on('session.info', () => ({ value: { platform: 'linux' } as never }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('clock.after', () => ({ value: undefined }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  const [opened, ...added] = await Promise.all([
+    $.command.run(idea('Desk Shelf')),
+    $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text: 'Plywood' } as never),
+    $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text: 'Magnets' } as never),
+  ])
+
+  expect(opened.text).toBe('Started "Desk Shelf" in docs/project/.')
+  for (const result of added) expect(String((result as { result?: string }).result).startsWith('Idea ')).toBe(true)
+  const record = [...files].find(([path]) => path.replace(/\\/g, '/').endsWith('docs/project/project.json'))?.[1]
+  const ideas = (JSON.parse(record ?? '{}').ideas as Array<{ text: string }>).map(entry => entry.text)
+  expect(ideas).toEqual(['Plywood', 'Magnets'])
+})
+
+test('a change that fails does not hold up the ones after it', async ($, on) => {
+  const files = new Map<string, string>()
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'idea' } }))
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('session.root', () => ({ value: '/work' }))
+  on('session.info', () => ({ value: { platform: 'linux' } as never }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.close', () => ({ deny: 'the pane is gone' }))
+  on('clock.after', () => ({ value: undefined }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await $.command.run(idea('Desk Shelf'))
+  const closing = $.command.run(idea('cerrar')).then(() => 'closed', () => 'failed')
+  const adding = $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text: 'Plywood' } as never)
+
+  expect(await closing).toBe('failed')
+  expect(String((await adding as { result?: string }).result).startsWith('Idea ')).toBe(true)
+  const record = [...files].find(([path]) => path.replace(/\\/g, '/').endsWith('docs/project/project.json'))?.[1]
+  expect((JSON.parse(record ?? '{}').ideas as Array<{ text: string }>).map(entry => entry.text)).toEqual(['Plywood'])
+})
+
+test('a slow thumbnail from /idea never replaces a newer concept image', async ($, on) => {
+  const files = new Map<string, string>()
+  const concept = { file: 'docs/project/concept.png', prompt: 'old castle' }
+  // The engine hands the hooks absolute paths, shaped by the platform: match by their end.
+  const find = (path: string) => [...files.keys()].find(key => path.replace(/\\/g, '/').endsWith(key))
+  files.set('docs/project/project.json', JSON.stringify({
+    version: 1, name: 'Desk Shelf', createdAt: '', updatedAt: '', brief: null,
+    plan: [], ideas: [], nextSteps: [], files: [], concept,
+  }))
+  files.set('/downloads/new.png', 'png')
+  let releaseOld: (stdout: string) => void = () => undefined
+  let oldStarted: () => void = () => undefined
+  const started = new Promise<void>(resolve => { oldStarted = resolve })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'idea' } }))
+  on('fs.exists', (_, e) => ({ value: find(e.path) !== undefined || e.path.endsWith('concept.png') }))
+  on('fs.read', (_, e) => ({ value: files.get(find(e.path) ?? '') ?? '' }))
+  on('fs.write', (_, e) => {
+    files.set(find(e.path) ?? e.path, e.text)
+    return { value: undefined }
+  })
+  on('session.root', () => ({ value: '/work' }))
+  on('session.info', () => ({ value: { platform: 'windows' } as never }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('clock.after', () => ({ value: undefined }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('process.run', async (_, e) => {
+    const fresh = e.argv.includes('-CopyTo')
+    const stdout = fresh ? '4 3 TkVX' : await new Promise<string>(resolve => { releaseOld = resolve; oldStarted() })
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await $.command.run(idea(''))
+  await started
+  const savedImage = await $.tool.call({ tool: 'mcp__narsil-idea__save_concept_image', path: '/downloads/new.png', prompt: 'new castle' } as never)
+  expect((savedImage as { result?: string }).result).toBe('Concept image saved as docs/project/concept.png.')
+  releaseOld('4 3 T0xE')
+  await new Promise<void>(resolve => setTimeout(resolve, 50))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const thumbnail = await ui.find({ type: 'Svg' })
+  expect(String(thumbnail?.props.source).match(/base64,(\w+)/)?.[1]).toBe('TkVX')
+  await ui.unmount()
 })
