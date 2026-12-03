@@ -24,6 +24,8 @@ export type Project = {
   nextSteps: string[]
   files: AttachedFile[]
   concept: ConceptImage | null
+  /** Ids of the ideas already sent to Anduril as tasks, so closing again never repeats them. */
+  sentToAnduril?: string[]
 }
 
 export type Thumbnail = { width: number; height: number; base64: string }

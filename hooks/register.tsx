@@ -10,6 +10,9 @@ const DATA = `${DIR}/project.json`
 const DOC = `${DIR}/PROJECT.md`
 const SVG_LIMIT = 131_072
 const CLOSE_WORDS = new Set(['cerrar', 'close'])
+const FORCE_WORDS = new Set(['forzar', 'force'])
+// Anduril's to-do list ("Pendientes"): a task's project groups it, and a new name starts a new project.
+const ANDURIL_TASK = 'mcp__anduril__save_task'
 const IMAGE_WORDS = new Set(['imagen', 'image'])
 const IMAGE_FILE = /\.(png|jpe?g|webp)$/i
 const STATUS_MARK: Record<IdeaStatus, string> = { open: '○', chosen: '✓', discarded: '✗' }
@@ -80,6 +83,7 @@ type Io = {
   openPane: (title: string) => Promise<void>
   closePane: () => Promise<void>
   submit: (text: string) => Promise<void>
+  callTool: (input: Record<string, unknown>) => Promise<{ deny?: string }>
 }
 
 async function loadProject(io: Io): Promise<Project | null> {
@@ -258,10 +262,10 @@ const toolName = (name: string) => `mcp__${PLUGIN}__${name}`
 // mode on or off without the slash command.
 const MODE_TOOL = {
   name: 'project_mode',
-  description: 'narsil-idea: Turn the project facilitator mode on or off for this folder. Call it when the person asks in their own words to start, open, resume or ideate a project (for example "abre el modo idea para Estantería", "quiero idear un proyecto", "retoma el proyecto"), or to leave or close that mode. action "open" with the project name to start one (omit name to resume the one saved here); action "close" to leave.',
+  description: 'narsil-idea: Turn the project facilitator mode on or off for this folder. Call it when the person asks in their own words to start, open, resume or ideate a project (for example "abre el modo idea para Estantería", "quiero idear un proyecto", "retoma el proyecto"), or to leave or close that mode. action "open" with the project name to start one (omit name to resume the one saved here); action "close" to leave: it refuses while the plan or next steps are missing, and sends the open and chosen ideas to Anduril as tasks of the project. force: true closes anyway, only when the person insists.',
   inputSchema: {
     type: 'object',
-    properties: { action: { type: 'string', enum: ['open', 'close'] }, name: { type: 'string' } },
+    properties: { action: { type: 'string', enum: ['open', 'close'] }, name: { type: 'string' }, force: { type: 'boolean' } },
     required: ['action'],
   },
 }
@@ -300,13 +304,24 @@ async function disposeTools(): Promise<void> {
   await Promise.all(disposing.map(dispose => dispose().catch(() => undefined)))
 }
 
+const missingToClose = (project: Project): string[] => [
+  ...(project.plan.length === 0 ? ['a plan'] : []),
+  ...(project.nextSteps.length === 0 ? ['next steps'] : []),
+]
+
 function facilitator(project: Project): string {
+  const missing = missingToClose(project)
   return [
     'NARSIL IDEA: PROJECT FACILITATOR MODE',
     `The person is shaping the project "${project.name}" with you. Reply in the person's language.`,
     '- Be proactive: propose concrete ideas, alternatives and tradeoffs without waiting to be asked.',
     '- Ask exactly one question at a time, then stop and wait for the answer.',
     '- Before saving, say in one or two lines what you will save; save once the person agrees.',
+    '- Work in stages and say when you move on: 1) the brief, 2) ideas, proposed and collected, then chosen or discarded with set_idea_status, 3) a plan of ordered steps built from the chosen ideas, 4) next steps: the few concrete actions that come right after this conversation.',
+    '- The project is not finished until a plan and next steps are saved. When the person wants to stop before that, draft both from what is already agreed and ask to save them.',
+    '- After each saved decision, check that the next steps still say what comes next, and update them with set_next_steps when they do not.',
+    `- To leave the mode call project_mode with action "close". It refuses while the plan or next steps are missing; pass force: true only when the person insists on leaving without them. Closing sends the open and chosen ideas to Anduril as tasks of the project "${project.name}".`,
+    missing.length > 0 ? `- Still missing before the project can close: ${missing.join(' and ')}.` : '- The plan and next steps are saved: the project can close.',
     '- Keep the record current only through the narsil-idea tools (save_brief, save_plan, add_idea, set_idea_status, set_next_steps, attach_file, save_concept_image, get_project). Never edit docs/project/ by hand.',
     '- Do not write product code in this mode unless the person explicitly asks for it.',
     '- When the brief is clear and there is no concept image, offer it once as a question that names both steps, for example "¿Genero y descargo la imagen conceptual?". A yes to that question is the person\'s request to generate and download it.',
@@ -347,11 +362,48 @@ async function requestImage(io: Io): Promise<CommandRunResult> {
   return { text: 'Asking Claude for the concept image.' }
 }
 
-async function closeProject(io: Io): Promise<CommandRunResult> {
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`
+
+// Sends each open or chosen idea not sent before as an Anduril task of the
+// project. Anduril is optional: without it the ideas wait for the next close.
+async function sendIdeasToAnduril(io: Io, project: Project): Promise<string> {
+  const sent = new Set(project.sentToAnduril ?? [])
+  const pending = project.ideas.filter(entry => entry.status !== 'discarded' && !sent.has(entry.id))
+  if (pending.length === 0) return ''
+  let failure = ''
+  for (const entry of pending) {
+    try {
+      const done = await io.callTool({
+        tool: ANDURIL_TASK,
+        name: entry.text,
+        project: project.name,
+        description: `${entry.status === 'chosen' ? 'Chosen' : 'Open'} idea from the project "${project.name}" (narsil-idea).`,
+      })
+      if (done.deny) failure = done.deny
+      else sent.add(entry.id)
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+    }
+    if (failure) break
+  }
+  const count = sent.size - (project.sentToAnduril ?? []).length
+  if (count > 0) await saveProject(io, { ...project, sentToAnduril: [...sent] })
+  const lines = count > 0 ? [`Sent ${plural(count, 'idea')} to Anduril as tasks of the project "${project.name}".`] : []
+  if (failure) lines.push(`Anduril did not take ${count > 0 ? 'the rest of the ideas' : 'the ideas'} (${failure}); closing again sends them.`)
+  return lines.join('\n')
+}
+
+type Closing = { isClosed: boolean; text: string; missing: string[] }
+
+async function closeProject(io: Io, force: boolean): Promise<Closing> {
+  const project = (await io.state()).project ?? (await loadProject(io))
+  const missing = project ? missingToClose(project) : []
+  if (project && missing.length > 0 && !force) return { isClosed: false, text: '', missing }
+  const sent = project ? await sendIdeasToAnduril(io, project) : ''
   await io.setState(state => ({ ...state, isActive: false }))
   await disposeTools()
   await io.closePane()
-  return { text: 'Facilitator mode closed. The record stays in docs/project/.' }
+  return { isClosed: true, text: ['Facilitator mode closed. The record stays in docs/project/.', sent].filter(Boolean).join('\n'), missing }
 }
 
 function fileUrl(root: string, file: string): string {
@@ -408,11 +460,18 @@ export const register: Register = on => {
       closePane: () => $.ui.close({ id: PANE }),
       // A command.run hook holds the turn a submit would wait on: send it once the hook has returned.
       submit: async text => { $.clock.after(50, () => { void $.prompt.submit({ text }) }) },
+      callTool: async input => await $.tool.call(input as never),
     }
     const args = e.args.trim()
-    const word = args.toLowerCase()
-    return serialized(() => {
-      if (CLOSE_WORDS.has(word)) return closeProject(io)
+    const [word = '', option = ''] = args.toLowerCase().split(/\s+/)
+    return serialized(async () => {
+      if (CLOSE_WORDS.has(word)) {
+        const closing = await closeProject(io, FORCE_WORDS.has(option))
+        if (closing.isClosed) return { text: closing.text }
+        const name = (await io.state()).project?.name ?? ''
+        void io.submit(`Narsil Idea (/idea cerrar): the person wants to close "${name}", which still needs ${closing.missing.join(' and ')}. Draft them from what is agreed, ask to save them, then close with project_mode.`)
+        return { text: `"${name}" still needs ${closing.missing.join(' and ')}: asking Claude to finish them. /idea cerrar forzar closes anyway.` }
+      }
       if (IMAGE_WORDS.has(word)) return requestImage(io)
       return openProject(io, args)
     })
@@ -440,11 +499,20 @@ export const register: Register = on => {
       closePane: () => $.ui.close({ id: PANE }),
       // The model is already in its turn: it goes on from the tool's result.
       submit: async () => undefined,
+      callTool: async input => await $.tool.call(input as never),
     }
     const input = e as unknown as Record<string, unknown>
     try {
       return await serialized(async () => {
-        const done = text(input.action) === 'close' ? await closeProject(io) : await openProject(io, text(input.name))
+        if (text(input.action) === 'close') {
+          const closing = await closeProject(io, input.force === true)
+          return {
+            result: closing.isClosed
+              ? closing.text
+              : `Not closed: the project still needs ${closing.missing.join(' and ')}. Draft them from what is agreed, ask the person to save them, then close again. Pass force: true only if the person insists on leaving without them.`,
+          }
+        }
+        const done = await openProject(io, text(input.name))
         const state = await io.state()
         const message = state.isActive && state.project
           ? `${done.text}\nFacilitator mode is on from now on: greet briefly, say what is saved, and ask your first question.\n\n${facilitator(state.project)}`
@@ -479,6 +547,7 @@ export const register: Register = on => {
         openPane: async () => undefined,
         closePane: async () => undefined,
         submit: async () => undefined,
+        callTool: async () => { throw new Error('only closing calls other tools') },
       }
       return serialized(async () => {
         const state = await io.state()

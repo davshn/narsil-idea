@@ -103,7 +103,7 @@ test('project_mode opens a project from a request in plain words', async ($, on)
   // The engine accepts a registered tool's result only as text (or content blocks).
   expect(typeof (ran as { result?: unknown }).result).toBe('string')
 
-  const closed = await $.tool.call({ tool: 'mcp__narsil-idea__project_mode', action: 'close' } as never)
+  const closed = await $.tool.call({ tool: 'mcp__narsil-idea__project_mode', action: 'close', force: true } as never)
   expect((closed as { result?: string }).result).toBe('Facilitator mode closed. The record stays in docs/project/.')
 })
 
@@ -183,7 +183,7 @@ test('a change that fails does not hold up the ones after it', async ($, on) => 
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   await $.command.run(idea('Desk Shelf'))
-  const closing = $.command.run(idea('cerrar')).then(() => 'closed', () => 'failed')
+  const closing = $.command.run(idea('cerrar forzar')).then(() => 'closed', () => 'failed')
   const adding = $.tool.call({ tool: 'mcp__narsil-idea__add_idea', text: 'Plywood' } as never)
 
   expect(await closing).toBe('failed')
@@ -237,4 +237,129 @@ test('a slow thumbnail from /idea never replaces a newer concept image', async (
   const thumbnail = await ui.find({ type: 'Svg' })
   expect(String(thumbnail?.props.source).match(/base64,(\w+)/)?.[1]).toBe('TkVX')
   await ui.unmount()
+})
+
+test('the project does not close until it has a plan and next steps, then its ideas go to Anduril', async ($, on) => {
+  const files = new Map<string, string>()
+  const tasks: Array<Record<string, unknown>> = []
+  let isPaneClosed = false
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'idea' } }))
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('session.root', () => ({ value: '/work' }))
+  on('session.info', () => ({ value: { platform: 'linux' } as never }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.close', () => {
+    isPaneClosed = true
+    return { value: undefined }
+  })
+  on('tool.call', { tool: 'mcp__anduril__save_task' } as never, (_, e) => {
+    tasks.push({ ...(e as Record<string, unknown>) })
+    return { result: 'Task saved.' } as never
+  })
+  const call = async (tool: string, input: Record<string, unknown>) =>
+    String(((await $.tool.call({ tool: `mcp__narsil-idea__${tool}`, ...input } as never)) as { result?: string }).result)
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await call('project_mode', { action: 'open', name: 'Desk Shelf' })
+  await call('add_idea', { text: 'Castle towers' })
+  await call('add_idea', { text: 'Magnetic bases' })
+  const discarded = (await call('add_idea', { text: 'Glass doors' })).match(/Idea (\w+) added/)?.[1]
+  await call('set_idea_status', { id: discarded, status: 'discarded' })
+
+  const early = await call('project_mode', { action: 'close' })
+  expect(early.startsWith('Not closed: the project still needs a plan and next steps.')).toBe(true)
+  expect(isPaneClosed).toBe(false)
+  expect(tasks).toEqual([])
+
+  await call('save_plan', { steps: ['Measure the desk', 'Draw the towers'] })
+  await call('set_next_steps', { steps: ['Buy plywood'] })
+  const closed = await call('project_mode', { action: 'close' })
+
+  expect(closed).toBe('Facilitator mode closed. The record stays in docs/project/.\nSent 2 ideas to Anduril as tasks of the project "Desk Shelf".')
+  expect(isPaneClosed).toBe(true)
+  expect(tasks.map(task => [task.name, task.project])).toEqual([
+    ['Castle towers', 'Desk Shelf'],
+    ['Magnetic bases', 'Desk Shelf'],
+  ])
+
+  const again = await call('project_mode', { action: 'close' })
+  expect(again).toBe('Facilitator mode closed. The record stays in docs/project/.')
+  expect(tasks.length).toBe(2)
+})
+
+test('/idea cerrar asks Claude to finish the plan first, and forzar closes anyway', async ($, on) => {
+  const files = new Map<string, string>()
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'idea' } }))
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('session.root', () => ({ value: '/work' }))
+  on('session.info', () => ({ value: { platform: 'linux' } as never }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.close', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await $.command.run(idea('Desk Shelf'))
+  const held = await $.command.run(idea('cerrar'))
+  expect(held.text).toBe('"Desk Shelf" still needs a plan and next steps: asking Claude to finish them. /idea cerrar forzar closes anyway.')
+
+  const forced = await $.command.run(idea('cerrar forzar'))
+  expect(forced.text).toBe('Facilitator mode closed. The record stays in docs/project/.')
+})
+
+test('closing without Anduril keeps the ideas to send next time', async ($, on) => {
+  const files = new Map<string, string>()
+  let isAndurilUp = false
+  const tasks: string[] = []
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'idea' } }))
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.read', (_, e) => ({ value: files.get(e.path) ?? '' }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('session.root', () => ({ value: '/work' }))
+  on('session.info', () => ({ value: { platform: 'linux' } as never }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__narsil-idea__${e.name}` } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.close', () => ({ value: undefined }))
+  on('tool.call', { tool: 'mcp__anduril__save_task' } as never, (_, e) => {
+    if (!isAndurilUp) throw new Error('no tool is named mcp__anduril__save_task')
+    tasks.push(String((e as { name?: string }).name))
+    return { result: 'Task saved.' } as never
+  })
+  const call = async (tool: string, input: Record<string, unknown>) =>
+    String(((await $.tool.call({ tool: `mcp__narsil-idea__${tool}`, ...input } as never)) as { result?: string }).result)
+
+  await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
+  await call('project_mode', { action: 'open', name: 'Desk Shelf' })
+  await call('add_idea', { text: 'Castle towers' })
+  await call('save_plan', { steps: ['Measure the desk'] })
+  await call('set_next_steps', { steps: ['Buy plywood'] })
+
+  const offline = await call('project_mode', { action: 'close' })
+  // A missing tool rejects the call; the reason is the engine's own wording.
+  expect(offline.startsWith('Facilitator mode closed. The record stays in docs/project/.\nAnduril did not take the ideas (')).toBe(true)
+  expect(offline.endsWith('); closing again sends them.')).toBe(true)
+  expect(tasks).toEqual([])
+
+  isAndurilUp = true
+  const online = await call('project_mode', { action: 'close' })
+  expect(online).toBe('Facilitator mode closed. The record stays in docs/project/.\nSent 1 idea to Anduril as tasks of the project "Desk Shelf".')
+  expect(tasks).toEqual(['Castle towers'])
 })
